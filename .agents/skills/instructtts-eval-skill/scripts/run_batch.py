@@ -1,20 +1,32 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-InstructTTSEval-style consistency scoring via Antigravity CLI (agy),
+InstructTTSEval-style consistency scoring via the Antigravity CLI (agy),
 using the user's subscription session instead of a pay-per-token API key.
 
 Ported from the original InstructTTSEval `gemini_eval.py`, but:
   - calls `agy -p ...` per item instead of the google-genai SDK
-  - is deliberately SEQUENTIAL, not multiprocess/parallel, because
-    Antigravity CLI subscription quota has been reported to run out
-    very quickly under concurrent load
+  - is deliberately SEQUENTIAL, not multiprocess/parallel, because the
+    Antigravity CLI subscription quota is shared across the whole account
+    and is easy to exhaust under concurrent load
   - is resumable: re-running with the same --output_jsonl skips
     (id, instruction_type) pairs already scored
-  - detects quota-exceeded responses and stops cleanly rather than
-    burning through retries
-  - works around the known "agy -p" non-TTY stdout-drop bug by running
-    the call through a pseudo-terminal via the `script` command
+  - detects quota-exceeded responses and stops cleanly (exit code 2)
+    rather than burning through retries
+
+Verified against agy 1.1.1 on Windows (2026-07):
+  - real flags are `-p/--print`, `--model`, `--print-timeout`; there is NO
+    `--output-format`, `--headless`, or `--approve` flag (older drafts of
+    this script assumed those — they do not exist).
+  - `agy -p` prints its answer to stdout fine under a normal (non-TTY)
+    subprocess pipe, so no `script`/pty wrapper is needed (and `script`
+    does not exist on Windows anyway).
+  - agy prints the model's reply as PLAIN TEXT (often a ```json fenced
+    block), not a JSON envelope.
+  - audio is attached by putting `@<path>` inline in the prompt text; the
+    file must actually exist or the model may hallucinate from the name.
+  - the consistency verdict field emitted by eval_prompt.txt is `一致性`
+    (Chinese), NOT `일치성`/`consistency`.
 
 Usage:
   python run_batch.py \
@@ -22,24 +34,19 @@ Usage:
     --output_jsonl  data_score.jsonl \
     --prompt_file   references/eval_prompt.txt \
     --instruction_type ALL \
+    --model "Gemini 3.5 Flash (Low)" \
     --limit 10 \
-    --sleep 3
-
-NOTE: `agy`'s exact CLI flags (--output-format, --headless, --approve,
-non-TTY behavior) have been changing release to release since launch
-(May 2026). Run `agy --help` and adjust AGY_BASE_ARGS below if flags
-have moved.
+    --sleep 2
 """
 import os
 import re
 import sys
 import json
 import time
-import shlex
+import shutil
 import logging
 import argparse
 import subprocess
-import tempfile
 
 logging.basicConfig(
     level=logging.INFO,
@@ -48,10 +55,7 @@ logging.basicConfig(
     filemode='a'
 )
 
-# Flags to pass to every agy invocation. Adjust if `agy --help` shows
-# these have changed. --headless + --approve avoid the CLI hanging on
-# an interactive approval prompt in a non-interactive script.
-AGY_BASE_ARGS = ["--output-format", "json", "--headless", "--approve", "none"]
+CONSISTENCY_KEYS = ["一致性", "consistency", "일치성"]
 
 QUOTA_ERROR_PATTERNS = [
     "quota reached",
@@ -59,7 +63,11 @@ QUOTA_ERROR_PATTERNS = [
     "rate limit",
     "resource exhausted",
     "quota exceeded",
+    "you have reached your",
+    "usage limit",
 ]
+
+PLACEHOLDER = "<此处插入待评测的语音风格描述>"
 
 
 def parse_args():
@@ -69,8 +77,13 @@ def parse_args():
     p.add_argument("--prompt_file", required=True)
     p.add_argument("--instruction_type", default="ALL", choices=["APS", "DSD", "RP", "ALL"])
     p.add_argument("--limit", type=int, default=None, help="Only process the first N items (for pilot runs)")
-    p.add_argument("--sleep", type=float, default=3.0, help="Seconds to sleep between calls")
+    p.add_argument("--sleep", type=float, default=2.0, help="Seconds to sleep between calls")
+    p.add_argument("--model", default="Gemini 3.5 Flash (Low)",
+                   help="agy model name (see `agy models`). Use a Gemini Pro tier for the final scoring run.")
     p.add_argument("--agy_bin", default="agy", help="Path to the agy binary, if not on PATH")
+    p.add_argument("--print_timeout", type=int, default=300, help="Per-call agy --print-timeout, in seconds")
+    p.add_argument("--audio_root", default=".",
+                   help="Directory that gen_path values are relative to (default: current dir)")
     p.add_argument("--max_retries", type=int, default=3)
     return p.parse_args()
 
@@ -106,7 +119,7 @@ def already_scored_keys(output_path):
 def extract_json_from_text(text):
     """Same multi-strategy JSON extraction as the original gemini_eval.py."""
     try:
-        if "```json" in text and "```" in text:
+        if "```json" in text:
             m = re.search(r"```json\s*(.*?)\s*```", text, re.DOTALL)
             if m:
                 return json.loads(m.group(1))
@@ -117,7 +130,7 @@ def extract_json_from_text(text):
         for match in pattern.findall(text):
             try:
                 parsed = json.loads(match)
-                if "일치성" in parsed or "consistency" in parsed:
+                if any(k in parsed for k in CONSISTENCY_KEYS):
                     return parsed
             except Exception:
                 continue
@@ -129,46 +142,17 @@ def extract_json_from_text(text):
         return None
 
 
-def strip_script_wrapper(text):
-    """
-    `script -qec "<cmd>" <logfile>` prepends a "Script started on ..."
-    line and appends a "Script done on ..." line around the real command
-    output. Strip those so we're left with exactly what agy printed.
-    """
-    lines = text.splitlines()
-    if lines and lines[0].startswith("Script started on"):
-        lines = lines[1:]
-    while lines and (lines[-1].strip() == "" or lines[-1].startswith("Script done on")):
-        lines = lines[:-1]
-    return "\n".join(lines)
-
-
-def run_agy_via_pty(agy_bin, prompt, timeout=120):
-    """
-    Run `agy -p <prompt> ...` through a pseudo-terminal using the `script`
-    command, working around the documented bug where agy silently drops
-    stdout when invoked under a non-TTY (pipe/subprocess) context.
-    Returns (stdout_text, returncode) with the `script` wrapper's own
-    header/footer lines already stripped out.
-    """
-    with tempfile.NamedTemporaryFile(mode="r", suffix=".out", delete=False) as tmp:
-        tmp_path = tmp.name
-    try:
-        cmd = [agy_bin, "-p", prompt] + AGY_BASE_ARGS
-        # `script -qec "<cmd>" <logfile>` allocates a pty so agy behaves
-        # as if it were run interactively, then we read the logfile back.
-        quoted_cmd = " ".join(shlex.quote(c) for c in cmd)
-        wrapper = ["script", "-qec", quoted_cmd, tmp_path]
-        proc = subprocess.run(wrapper, capture_output=True, text=True, timeout=timeout)
-        with open(tmp_path, "r", encoding="utf-8", errors="replace") as f:
-            raw = f.read()
-        output = strip_script_wrapper(raw)
-        return output, proc.returncode
-    finally:
-        try:
-            os.unlink(tmp_path)
-        except OSError:
-            pass
+def coerce_verdict(value):
+    """Map the model's consistency value to a Python bool, or None if unclear."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        v = value.strip().lower()
+        if v in ("true", "yes", "符合", "是", "1"):
+            return True
+        if v in ("false", "no", "不符合", "否", "0"):
+            return False
+    return None
 
 
 def looks_like_quota_error(text):
@@ -176,21 +160,46 @@ def looks_like_quota_error(text):
     return any(pat in lowered for pat in QUOTA_ERROR_PATTERNS)
 
 
-def score_one(agy_bin, prompt_text, audio_path, max_retries):
-    """Score a single audio+instruction pair. Returns (True/False/None, raw_text_or_None, quota_hit: bool)."""
+def run_agy(agy_bin, prompt, model, print_timeout):
+    """
+    Run a single `agy -p <prompt> --model <model>` call and return
+    (stdout_text, returncode). Uses explicit utf-8 decoding because agy
+    emits Chinese rubric text and the Windows console default (cp949) would
+    otherwise corrupt it.
+    """
+    cmd = [agy_bin, "-p", prompt, "--model", model, "--print-timeout", f"{print_timeout}s"]
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=print_timeout + 60,
+        )
+    except subprocess.TimeoutExpired:
+        return "", -1
+    out = (proc.stdout or "") + (("\n" + proc.stderr) if proc.stderr else "")
+    return out, proc.returncode
+
+
+def score_one(agy_bin, prompt_text, audio_path, model, print_timeout, max_retries):
+    """Score a single audio+instruction pair.
+    Returns (True/False/None verdict, raw_text_or_None, quota_hit: bool)."""
     if not os.path.isfile(audio_path):
-        logging.warning(f"Audio file not found: {audio_path}")
+        # Never send a missing path to agy: with the file absent it will
+        # happily hallucinate a plausible-sounding verdict from the prompt.
+        logging.warning(f"Audio file not found, scoring as null: {audio_path}")
         return None, None, False
 
-    # Reference the audio file inline the same way you'd hand any local
-    # file to the agent in the CLI.
-    full_prompt = f"{prompt_text}\n\n@{audio_path}"
+    ref = "@" + audio_path.replace("\\", "/")
+    full_prompt = f"{prompt_text}\n\n{ref}"
 
+    raw_output = None
     for attempt in range(max_retries):
-        raw_output, returncode = run_agy_via_pty(agy_bin, full_prompt)
+        raw_output, returncode = run_agy(agy_bin, full_prompt, model, print_timeout)
 
         if looks_like_quota_error(raw_output):
-            logging.error(f"Quota error detected for {audio_path}: {raw_output[:300]}")
+            logging.error(f"Quota error for {audio_path}: {raw_output[:300]}")
             return None, raw_output, True
 
         if not raw_output.strip():
@@ -198,34 +207,18 @@ def score_one(agy_bin, prompt_text, audio_path, max_retries):
             time.sleep(2)
             continue
 
-        # --output-format json wraps the model's reply in {"response": "...", "stats": {...}}
-        wrapper_json = None
-        try:
-            wrapper_json = json.loads(raw_output)
-        except Exception:
-            # Some agy versions still emit ANSI-decorated TUI text even
-            # under --output-format json when run via a pty; try to
-            # find the JSON object embedded in the raw stream.
-            wrapper_json = extract_json_from_text(raw_output)
-
-        model_text = None
-        if isinstance(wrapper_json, dict) and "response" in wrapper_json:
-            model_text = wrapper_json["response"]
-        elif isinstance(wrapper_json, dict):
-            model_text = json.dumps(wrapper_json, ensure_ascii=False)
-        else:
-            model_text = raw_output
-
-        result = extract_json_from_text(model_text)
+        result = extract_json_from_text(raw_output)
         if result:
-            verdict = result.get("일치성", result.get("consistency"))
-            if verdict is not None:
-                return bool(verdict), raw_output, False
+            for k in CONSISTENCY_KEYS:
+                if k in result:
+                    verdict = coerce_verdict(result[k])
+                    if verdict is not None:
+                        return verdict, raw_output, False
 
-        logging.warning(f"Could not extract consistency verdict on attempt {attempt+1} for {audio_path}")
+        logging.warning(f"No consistency verdict on attempt {attempt+1} for {audio_path}: {raw_output[:300]}")
         time.sleep(2)
 
-    return None, raw_output if 'raw_output' in dir() else None, False
+    return None, raw_output, False
 
 
 def calculate_statistics(results):
@@ -268,6 +261,7 @@ def print_statistics(stats):
 
 def main():
     args = parse_args()
+    agy_bin = shutil.which(args.agy_bin) or args.agy_bin
     template = load_template(args.prompt_file)
     items = load_jsonl(args.input_jsonl)
     if args.limit:
@@ -282,7 +276,6 @@ def main():
     quota_hit = False
     processed = 0
 
-    # Append mode so a resumed run doesn't clobber prior progress.
     with open(args.output_jsonl, "a", encoding="utf-8", buffering=1) as fout:
         for item in items:
             if quota_hit:
@@ -295,16 +288,20 @@ def main():
                 if inst_type not in item:
                     continue
                 if (rid, inst_type) in done:
-                    continue  # already scored in a previous run
-
-                instr = item[inst_type].get("instruction")
-                audio_path = item[inst_type].get("gen_path")
-                if not instr or not audio_path:
                     continue
 
-                prompt_text = template.replace("<此处插入待评测的语音风格描述>", instr)
-                print(f"Scoring id={rid} type={inst_type} audio={audio_path} ...")
-                verdict, raw, quota_error = score_one(args.agy_bin, prompt_text, audio_path, args.max_retries)
+                block = item[inst_type]
+                instr = block.get("instruction")
+                gen_path = block.get("gen_path")
+                if not instr or not gen_path:
+                    continue
+                audio_path = gen_path if os.path.isabs(gen_path) else os.path.join(args.audio_root, gen_path)
+
+                prompt_text = template.replace(PLACEHOLDER, instr)
+                print(f"Scoring id={rid} type={inst_type} audio={audio_path} ...", flush=True)
+                verdict, raw, quota_error = score_one(
+                    agy_bin, prompt_text, audio_path, args.model, args.print_timeout, args.max_retries
+                )
 
                 if quota_error:
                     print("\n!!! Quota-exceeded response detected. Stopping the batch cleanly.")
@@ -312,9 +309,10 @@ def main():
                     quota_hit = True
                     break
 
+                print(f"    -> {verdict}", flush=True)
                 row_result[inst_type] = {
                     "instruction": instr,
-                    "gen_path": audio_path,
+                    "gen_path": gen_path,
                     "gemini_score": verdict,
                 }
                 any_new = True
@@ -330,7 +328,7 @@ def main():
     print_statistics(stats)
 
     if quota_hit:
-        sys.exit(2)  # distinct exit code so a wrapper script can detect "stopped due to quota"
+        sys.exit(2)
 
 
 if __name__ == "__main__":

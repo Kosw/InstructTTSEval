@@ -13,13 +13,26 @@ using the Antigravity CLI's own authenticated session (Google AI
 Pro/Ultra subscription) instead of a pay-per-token API key.
 
 **Important constraint learned from prior testing**: Antigravity CLI's
-subscription quota has been reported to be exhausted after a very small
-number of prompts in some cases, and non-interactive (`-p`) invocations
-have a known bug where stdout can be silently dropped under a
-non-TTY/pipe. Because of this, **always run the pilot before a full
-batch**, and always use the resumable driver script rather than looping
-manually — never hand-loop `agy -p` calls yourself for more than a
-handful of items.
+subscription quota is shared across the whole account and can be
+exhausted after a relatively small number of prompts. Because of this,
+**always run the pilot before a full batch**, and always use the
+resumable driver script rather than looping manually — never hand-loop
+`agy -p` calls yourself for more than a handful of items.
+
+**Verified against agy 1.1.1 (Windows, 2026-07)**:
+- The real flags are `-p/--print`, `--model "<name>"` (see `agy models`),
+  and `--print-timeout <Ns>`. There is **no** `--output-format`,
+  `--headless`, or `--approve` flag — do not pass them.
+- `agy -p` prints to stdout fine under a normal subprocess pipe; no
+  `script`/pty wrapper is needed (and `script` doesn't exist on Windows).
+- agy returns the model's reply as **plain text** (usually a ```json
+  fenced block), not a JSON envelope.
+- The consistency verdict field emitted by `eval_prompt.txt` is `一致性`
+  (Chinese) — not `일치성` or `consistency`.
+- Audio is attached with an inline `@<path>` in the prompt. The file
+  **must actually exist**: given a missing path, the model hallucinates a
+  plausible verdict from the filename instead of erroring, so the driver
+  checks `os.path.isfile` first and scores a missing file as `null`.
 
 ## Files in this skill
 
@@ -52,9 +65,14 @@ handful of items.
      --output_jsonl <path/to/data_score_pilot.jsonl> \
      --prompt_file references/eval_prompt.txt \
      --instruction_type ALL \
+     --model "Gemini 3.5 Flash (Low)" \
+     --audio_root <dir/that/gen_path/is/relative/to> \
      --limit 10 \
-     --sleep 3
+     --sleep 2
    ```
+   Use a fast Gemini Flash tier for pilots to conserve quota; switch to a
+   Gemini Pro tier (e.g. `--model "Gemini 3.1 Pro (High)"`) for the final
+   scoring run, matching the original benchmark's `gemini-2.5-pro` judge.
    Report back to the user: how many of the 10 pilot items succeeded,
    how many hit quota errors, and how many had empty/dropped responses.
    **Do not proceed to a full run if more than ~20% of the pilot failed
@@ -70,7 +88,9 @@ handful of items.
      --output_jsonl <path/to/data_score.jsonl> \
      --prompt_file references/eval_prompt.txt \
      --instruction_type ALL \
-     --sleep 3
+     --model "Gemini 3.1 Pro (High)" \
+     --audio_root <dir/that/gen_path/is/relative/to> \
+     --sleep 2
    ```
    The script is resumable — if it stops partway (quota, crash,
    Ctrl-C), re-running the exact same command will skip items already
@@ -84,13 +104,14 @@ handful of items.
 ## Notes on the underlying mechanism
 
 - Each scored item is a single `agy -p "<rubric prompt with the audio
-  file referenced inline>" --output-format json` call. The audio file
-  is referenced the same way you'd reference any local file to the
-  agent (inline `@path/to/audio.wav` in the prompt text) so Antigravity's
-  multimodal input handles the actual listening — no separate upload/
-  delete step is needed (unlike the original `client.files.upload`/
-  `client.files.delete` pattern, which was specific to the pay-per-token
-  `google-genai` SDK).
+  file referenced inline>" --model "<gemini model>" --print-timeout
+  <Ns>` call. The audio file is referenced with an inline
+  `@path/to/audio.wav` in the prompt text so Antigravity's multimodal
+  input handles the actual listening — no separate upload/delete step is
+  needed (unlike the original `client.files.upload`/`client.files.delete`
+  pattern, which was specific to the pay-per-token `google-genai` SDK).
+  Verified: agy correctly distinguishes real audio content (e.g. tone vs
+  silence, and scores the InstructTTSEval reference clips as consistent).
 - Never fall back to writing your own ad-hoc loop that shells out to
   `agy` without going through `scripts/run_batch.py` — the script is
   the only place that implements the resumability, empty-response

@@ -188,3 +188,6 @@ results-*/
 # AI Agent
 .claude
 .omc
+
+
+*.wav
