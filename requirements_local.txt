@@ -1,0 +1,18 @@
+# Local generation + judging stack (Windows, RTX 5070 Ti / Blackwell sm_120)
+#
+# torch/torchvision MUST come from the cu128 index (Blackwell needs CUDA 12.8 builds):
+#   uv pip install torch==2.11.0 torchvision==0.26.0 --index-url https://download.pytorch.org/whl/cu128
+# then the rest:
+#   uv pip install -r requirements_local.txt
+#
+# Used by:
+#   gen/gen_qwen_vd.py            (Qwen3-TTS VoiceDesign generation)
+#   eval/qwen_omni_local_eval.py  (local Qwen2.5-Omni judge)
+#   eval/qwen_omni_eval.py        (vLLM/OpenAI-compatible judge client; needs only requests+tqdm)
+
+qwen-tts==0.1.1        # pins transformers==4.57.3, accelerate==1.12.0
+datasets>=5.0.0        # HF dataset streaming (use cast_column Audio(decode=False) to skip torchcodec)
+soundfile>=0.14.0      # wav read/write
+scipy>=1.18.0          # 24k -> 16k resampling for the judge (resample_poly)
+requests>=2.25.0
+tqdm>=4.60.0

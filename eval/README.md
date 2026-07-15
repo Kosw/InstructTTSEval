@@ -2,6 +2,8 @@
 
 This folder evaluates TTS-generated audio using Google's Gemini API for style consistency assessment.
 
+> **Cheaper alternative:** you can also use a self-hosted [Qwen3-Omni-30B-A3B-Instruct](https://huggingface.co/Qwen/Qwen3-Omni-30B-A3B-Instruct) as the judge instead of the Gemini API — see [Evaluation with Qwen3-Omni (vLLM)](#evaluation-with-qwen3-omni-vllm) below.
+
 ## Environment Setup
 
 ### 1. Install Python Dependencies
@@ -108,3 +110,46 @@ EVALUATION STATISTICS
      AVG:  77.70% (macro average)
 ============================================================
 ```
+
+## Evaluation with Qwen3-Omni (vLLM)
+
+`qwen_omni_eval.py` is a drop-in alternative to `gemini_eval.py` that uses a **self-hosted [Qwen3-Omni-30B-A3B-Instruct](https://huggingface.co/Qwen/Qwen3-Omni-30B-A3B-Instruct)** judge instead of the paid Gemini API. It talks to any OpenAI-compatible `/v1/chat/completions` endpoint that accepts audio input (e.g. vLLM), so the evaluation itself can run on a machine different from the GPU server.
+
+### 1. Serve the model on your GPU server
+
+```bash
+# On the GPU server (needs ~70+ GB VRAM in BF16; use -tp N for multi-GPU)
+pip install vllm
+vllm serve Qwen/Qwen3-Omni-30B-A3B-Instruct --port 8000
+```
+
+Check the [model card](https://huggingface.co/Qwen/Qwen3-Omni-30B-A3B-Instruct) for the recommended vLLM version and multimodal flags. Only text output (the "thinker") is needed for judging.
+
+### 2. Run the evaluation (same data format as above)
+
+Edit `run_qwen_omni_eval.sh`:
+
+```bash
+INPUT_JSONL="example_en.jsonl"            # Input JSONL file
+OUTPUT_JSONL="example_en_score.jsonl"     # Output JSONL file
+PROMPT_FILE="eval_prompt.txt"             # Prompt template (same one as Gemini)
+BASE_URL="http://<gpu-server>:8000/v1"    # vLLM OpenAI-compatible endpoint
+API_KEY="EMPTY"                           # vLLM default
+MODEL_NAME="Qwen/Qwen3-Omni-30B-A3B-Instruct"
+INSTRUCTION_TYPE="ALL"                    # ALL, APS, DSD, RP
+NUM_WORKERS=8                             # Concurrent request threads
+```
+
+Run:
+
+```bash
+chmod +x run_qwen_omni_eval.sh
+./run_qwen_omni_eval.sh
+```
+
+### Differences from the Gemini script
+
+- Scores are written to the **`qwen_score`** field (instead of `gemini_score`).
+- Audio is sent inline as base64 (`input_audio` content part) — no file upload/delete round-trips.
+- **Resumable:** with `--resume` (enabled in the shell script), re-running the same command keeps all non-null scores already present in the output file and only judges the missing/null ones. Results are flushed to disk after every item, so an interrupted run loses nothing.
+- Logs go to `qwen_omni_eval.log`.
