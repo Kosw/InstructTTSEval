@@ -10,3 +10,9 @@ testdata/
 
 # Tooling state
 .omc/
+
+# Package build artifacts
+*.egg-info/
+
+# Local scratch test area (judge.py downloaded from the Hub + test wavs)
+test/

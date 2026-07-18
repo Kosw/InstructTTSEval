@@ -1,0 +1,34 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "instructtts-eval"
+version = "0.2.0"
+description = "Judge TTS instruction-following with Qwen2.5-Omni against the InstructTTSEval Qwen evaluation set on the Hugging Face Hub"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "Kosw" }]
+dependencies = [
+    "torch",
+    "transformers>=4.52.0",
+    "accelerate>=1.0.0",
+    "datasets>=3.0.0",
+    "huggingface_hub>=0.30.0",
+    "soundfile>=0.13.0",
+    "scipy>=1.10.0",
+    "numpy",
+    "tqdm",
+    "requests",
+]
+
+[project.urls]
+Dataset = "https://huggingface.co/datasets/kosw/instructtts-qwen-eval"
+Source = "https://github.com/Kosw/InstructTTSEval"
+
+[project.scripts]
+instructtts-eval = "instructtts_eval.judge:main"
+
+[tool.setuptools]
+packages = ["instructtts_eval"]
